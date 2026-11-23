@@ -183,6 +183,8 @@ export function renderPage(siteKey: string): string {
   let solveMs = null;
   let expiresAt = 0;
   let submitting = false;
+  // The server says which check to show; until then the widget waits.
+  let opened = false;
 
   // The check reports its own progress; the status line only speaks for what this page
   // owns: loading, submitting, success, errors, and which step is next.
@@ -390,14 +392,18 @@ export function renderPage(siteKey: string): string {
     document.getElementById("lede").textContent = T.lede;
     show("loading", T.loading);
 
-    api("/api/open", {}).then((result) => {
+    // 425: the profile is still being read, which decides the check; ask again.
+    const open = (tries) => api("/api/open", {}).then((result) => {
+      if (result.status === 425 && tries > 0) { setTimeout(() => open(tries - 1), 1000); return; }
       if (!result.ok) { block(errorFor(result.status, result.body).text); return; }
       if (result.body.chat_title) document.getElementById("title").textContent = T.title(result.body.chat_title);
       expiresAt = result.body.expires_at || 0;
+      opened = true;
       tick();
       setInterval(tick, 1000);
       applyStep(result.body.step || null);
     }).catch(() => fail(T.offline));
+    open(3);
 
     const script = document.createElement("script");
     script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
@@ -405,11 +411,11 @@ export function renderPage(siteKey: string): string {
       if (app.dataset.state === "blocked") return;
       turnstileReady = true;
       openedAt = Date.now();
-      if (!step || step.kind === "cf") ensureWidget();
+      if (opened && (!step || step.kind === "cf")) ensureWidget();
     };
     script.onerror = () => {
       turnstileFailed = true;
-      if (!step || step.kind === "cf") fail(T.loadFailed);
+      if (opened && (!step || step.kind === "cf")) fail(T.loadFailed);
     };
     document.head.append(script);
   }

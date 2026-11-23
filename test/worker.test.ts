@@ -26,9 +26,9 @@ test("operator endpoints need the setup key", async () => {
 test("guard path: Telegram opens the Mini App, the page shows the group, approval answers the query", async () => {
   await w.requestJoin(USER, CHAT, { queryId: "Q1" });
   expect(w.calls).toEqual([
-    // The profile is read before the check, so an ad bio can be audited first.
-    { method: "getChat", params: { chat_id: USER } },
+    // Telegram wants the page within 10 seconds; the profile is read while it opens.
     { method: "sendChatJoinRequestWebApp", params: { chat_join_request_query_id: "Q1", web_app_url: `${ORIGIN}/` } },
+    { method: "getChat", params: { chat_id: USER } },
   ]);
   const data = await w.initData(USER, { chat_join_request_query_id: "Q1" });
   expect(await (await w.post("/api/open", { initData: data })).json()).toMatchObject({ chat_title: `chat${CHAT}` });
@@ -39,6 +39,26 @@ test("guard path: Telegram opens the Mini App, the page shows the group, approva
   });
   expect(w.latestAttempt(USER, CHAT)).toMatchObject({ status: "approved", tries: 1, solve_ms: 1800 });
   expect((await w.post("/api/verify", { initData: data, turnstileToken: "t" })).status).toBe(409);
+});
+
+test("a guard page opened before the audit ends waits for it, then shows the check it chose", async () => {
+  // 2026-11-23: the audit took 9-11 s, past Telegram's 10, and the person saw nothing.
+  let release!: () => void;
+  w.aiGate = new Promise((resolve) => (release = resolve));
+  w.avatars.set(USER, [{ file_id: "av", width: 320, height: 320 }]);
+  const joining = w.requestJoin(USER, CHAT, { queryId: "Q1", bio: "日入过万" });
+  while (!w.aiCalls.length) await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(w.methods()[0]).toBe("sendChatJoinRequestWebApp");
+  expect(w.latestAttempt(USER, CHAT).status).toBe("screening");
+
+  const data = await w.initData(USER, { chat_join_request_query_id: "Q1" });
+  setTimeout(() => release(), 700);
+  const opened = await w.post("/api/open", { initData: data });
+  await joining;
+  expect(opened.status).toBe(200);
+  // The bio is a listed word: the audit chose the strict check, and the page shows its first step.
+  expect(["cf", "math"]).toContain(readStep(await opened.json())?.kind ?? "none");
+  expect(w.callsTo("sendChatJoinRequestWebApp")).toHaveLength(1);
 });
 
 test("a redelivered guard query is handled once", async () => {
@@ -63,7 +83,7 @@ test("the DM speaks the requester's language", async () => {
   expect(dm.params.reply_markup.inline_keyboard[0][0].text).toBe("开始验证");
 });
 
-test("an ad bio is declined with the reason every time it asks; no check is offered", async () => {
+test("an ad bio is declined with the reason every time it asks; no check lets it in", async () => {
   w.decision = () => 0.95;
   w.model = () => ({ ad: true, confidence: 0.95, kind: "diversion", reason: "invite in the bio" });
   await w.requestJoin(USER, CHAT, { queryId: "Q1", bio: "私我 t.me/+abc", lang: "zh-hans" });
@@ -79,7 +99,13 @@ test("an ad bio is declined with the reason every time it asks; no check is offe
 
   await w.requestJoin(USER, CHAT, { queryId: "Q2", bio: "私我 t.me/+abc" });
   expect(w.latestAttempt(USER, CHAT)).toMatchObject({ status: "declined", error: "ad_profile" });
-  expect(w.callsTo("sendChatJoinRequestWebApp")).toHaveLength(0);
+  // The page opened before the audit ended; it gives the reason, and verifying changes nothing.
+  const data = await w.initData(USER, { chat_join_request_query_id: "Q2" });
+  const opened = await w.post("/api/open", { initData: data });
+  expect(opened.status).toBe(403);
+  expect(await opened.json()).toMatchObject({ reason: "ad_profile" });
+  expect((await w.post("/api/verify", { initData: data, turnstileToken: "t" })).status).toBe(403);
+  expect(w.callsTo("answerChatJoinRequestQuery").map((c) => c.params.result)).toEqual(["decline", "decline"]);
 });
 
 test("a suspect profile gets two Turnstile checks and a sum, in a shuffled order", async () => {
@@ -292,10 +318,9 @@ test("a request withdrawn before approval fails cleanly", async () => {
 test("a failed Mini App launch goes to the admins, and is declined directly after an hour", async () => {
   w.failMethods.sendChatJoinRequestWebApp = "Bad Request";
   await w.requestJoin(USER, CHAT, { queryId: "Q1" });
-  expect(w.calls.at(-1)).toEqual({
-    method: "answerChatJoinRequestQuery",
-    params: { chat_join_request_query_id: "Q1", result: "queue" },
-  });
+  expect(w.callsTo("answerChatJoinRequestQuery").map((c) => c.params)).toEqual([
+    { chat_join_request_query_id: "Q1", result: "queue" },
+  ]);
   expect(w.latestAttempt(USER, CHAT)).toMatchObject({ status: "queued", error: "sendChatJoinRequestWebApp: Bad Request" });
 
   w.calls = [];

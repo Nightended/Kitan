@@ -87,7 +87,9 @@ export function publicStep(c: ChallengeState): PublicStep {
     : { kind, index: c.index, total: c.steps.length };
 }
 
-// "screening": the profile audit is running in the background; nothing is sent yet.
+// "screening": the profile audit is running in the background. On the DM path nothing is
+// sent yet; on the guard path the page is already open, because Telegram wants it within
+// 10 seconds of the request, and it waits for the audit to choose the check.
 // Waiting states have a deadline like pending ones, because a join request
 // nobody answers locks the person out: they cannot ask again until it is
 // declined. "unreachable": Telegram would not let the bot DM this person
@@ -132,8 +134,8 @@ export type JoinEffect =
 export type Step = { ok: true; next: Attempt; effects: JoinEffect[] } | { ok: false; reason: Refusal };
 
 // Why an event does not apply: the user already passed, the attempt is closed
-// to them, or a waiting attempt is not yet due to expire.
-export type Refusal = "already_verified" | "closed" | "not_due";
+// to them, a waiting attempt is not yet due to expire, or the audit has not chosen the check yet.
+export type Refusal = "already_verified" | "closed" | "not_due" | "screening";
 
 // Time limits for a first try. Each check the person let lapse in this group
 // recently triples the next one, up to a cap: people who slipped up come back
@@ -166,7 +168,7 @@ export interface Intake {
 }
 
 // The first state of a new join request: declined at the door, or screening, which the
-// audit's "screened" event moves on.
+// audit's "screened" event moves on. A guard query is sent the page at once.
 export function intake(input: Intake): { attempt: NewAttempt; effects: JoinEffect[] } {
   const base = {
     chatId: input.chatId,
@@ -184,7 +186,7 @@ export function intake(input: Intake): { attempt: NewAttempt; effects: JoinEffec
         attempt: { ...base, status: "declined", decidedAt: input.at, reason },
         effects: [{ type: "answer", result: "decline" }],
       }
-    : { attempt: { ...base, status: "screening" }, effects: [] };
+    : { attempt: { ...base, status: "screening" }, effects: input.delivery.kind === "guard" ? [{ type: "challenge" }] : [] };
 }
 
 function checkTtl(a: Attempt): number {
@@ -197,7 +199,8 @@ export function step(a: Attempt, e: JoinEvent): Step {
       if (a.status !== "screening") return refuse(a);
       if (e.verdict === "ad") return declineAd(a, e.at);
       const challenge = e.verdict === "clean" ? null : e.recheck ? { ...e.strict, recheck: true as const } : e.strict;
-      return ok({ ...a, status: "pending", challenge, expiresAt: e.at + checkTtl(a) }, { type: "challenge" });
+      const next: Attempt = { ...a, status: "pending", challenge, expiresAt: e.at + checkTtl(a) };
+      return a.delivery.kind === "guard" ? ok(next) : ok(next, { type: "challenge" });
     }
 
     case "rejected": {
@@ -207,14 +210,14 @@ export function step(a: Attempt, e: JoinEvent): Step {
     }
 
     case "challenged":
-      if (a.status !== "pending") return refuse(a);
+      if (!challengeable(a)) return refuse(a);
       return a.delivery.kind === "dm"
         ? ok({ ...a, delivery: { ...a.delivery, messageId: e.messageId } })
         : ok(a);
 
     case "challenge_failed": {
       // A real person may be behind it either way: wait for them or the admins, but not forever.
-      if (a.status !== "pending") return refuse(a);
+      if (!challengeable(a)) return refuse(a);
       const waiting = {
         ...a,
         decidedAt: e.at,
@@ -258,9 +261,15 @@ export function isWaiting(a: Attempt): boolean {
   return a.status === "screening" || a.status === "pending" || a.status === "unreachable" || a.status === "queued";
 }
 
+// Where the check may be sent: pending, or still screening on the guard path.
+function challengeable(a: Attempt): boolean {
+  return a.status === "pending" || (a.status === "screening" && a.delivery.kind === "guard");
+}
+
 // Whether the user can still open and submit the check; the reason when not.
 export function openForUser(a: Attempt, at: number): Refusal | null {
   if (a.status === "approved") return "already_verified";
+  if (a.status === "screening" && at <= a.expiresAt) return "screening";
   if (a.status !== "pending" || at > a.expiresAt) return "closed";
   return null;
 }

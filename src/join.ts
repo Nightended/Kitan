@@ -44,7 +44,7 @@ interface Reach {
 }
 
 // A join request: declined at the door, or screened in the background (`background` runs
-// after the webhook has answered), then declined as an ad or sent the check.
+// after the webhook has answered), then declined as an ad or given the check.
 export async function onJoinRequest(
   env: Env,
   request: ChatJoinRequest,
@@ -92,6 +92,9 @@ export async function onJoinRequest(
     return;
   }
   const reach = { to: { dmChat: request.user_chat_id, lang: pickLang(request.from.language_code) }, origin };
+  // A guard query is sent the page before the audit, which can take 20 seconds: Telegram
+  // gives the bot 10, then shows the person nothing (2026-11-23, every late page lost).
+  await perform(env, attempt, first.effects, reach);
   background(screen(env, attempt, request, reach, now));
 }
 

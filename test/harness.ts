@@ -88,6 +88,7 @@ export class World {
   model: (prompt: string, model: string) => Record<string, unknown> = () => ({ ad: false, confidence: 0.9, kind: "none", reason: "chat" });
   decision: (prompt: string) => number = () => 0.01; // P(ad) a decision call returns
   aiCalls: { model: string; prompt: string }[] = [];
+  aiGate: Promise<void> | null = null; // while set, every model call waits on it: an audit still running
   private background: Promise<unknown>[] = [];
   private nextUpdate = 1;
   private nextMessage = 1;
@@ -100,6 +101,7 @@ export class World {
         const user = input.messages.find((m) => m.role === "user")?.content;
         const prompt = typeof user === "string" ? user : JSON.stringify(user);
         this.aiCalls.push({ model, prompt });
+        if (this.aiGate) await this.aiGate;
         if (input.logprobs) {
           // A decision: an empty think block, then "yes" or "no" with their probabilities.
           const p = this.decision(prompt);

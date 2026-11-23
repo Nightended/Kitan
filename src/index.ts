@@ -190,23 +190,32 @@ async function appealFor(env: Env, token: string, data: InitData, now: number): 
   return appeal;
 }
 
-// The user's pending attempt behind a Mini App request.
-async function attemptFor(env: Env, body: ClientBody, data: InitData): Promise<Attempt> {
+// The user's pending attempt behind a Mini App request. A guard-path page opens while the
+// audit still runs; `waitMs` holds the request until it has chosen the check.
+async function attemptFor(env: Env, body: ClientBody, data: InitData, waitMs = 0): Promise<Attempt> {
   const key = data.joinQueryId ? { queryId: data.joinQueryId } : body.token ? { token: body.token } : null;
-  const attempt = key ? await findAttempt(env.DB, key) : null;
+  let attempt = key ? await findAttempt(env.DB, key) : null;
+  for (const until = Date.now() + waitMs; key && attempt?.status === "screening" && Date.now() < until; ) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    attempt = await findAttempt(env.DB, key);
+  }
   if (!attempt || attempt.userId !== String(data.user.id)) {
     throw new HttpError(404, "No join request found. Request to join again.");
   }
+  if (attempt.status === "declined" && attempt.reason === "ad_profile") throw AD_PROFILE();
   const closed = openForUser(attempt, Date.now());
   if (closed) throw refusal(closed);
   return attempt;
 }
 
 function refusal(reason: Refusal): HttpError {
-  return reason === "already_verified"
-    ? new HttpError(409, "Already verified.")
-    : new HttpError(410, "This request expired. Request to join again.");
+  if (reason === "already_verified") return new HttpError(409, "Already verified.");
+  if (reason === "screening") return new HttpError(425, "The check is being prepared.");
+  return new HttpError(410, "This request expired. Request to join again.");
 }
+
+// The profile audit takes up to 20 seconds; the page asks again after each wait.
+const OPEN_WAIT_MS = 10_000;
 
 async function handleOpen(request: Request, env: Env): Promise<Response> {
   const { body, data } = await authenticate(request, env);
@@ -216,7 +225,7 @@ async function handleOpen(request: Request, env: Env): Promise<Response> {
     await markAppealOpened(env.DB, appeal.token, now);
     return json({ chat_title: await chatTitle(env.DB, appeal.chatId), expires_at: 0 });
   }
-  const attempt = await attemptFor(env, body, data);
+  const attempt = await attemptFor(env, body, data, OPEN_WAIT_MS);
   await markOpened(env.DB, attempt.id, now);
   return json({
     chat_title: attempt.chatTitle,

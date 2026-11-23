@@ -180,7 +180,7 @@ describe("screening", () => {
         { type: "tick", at: T0 + SCREEN_TTL_MS - 1 },
         { type: "tick", at: T0 + SCREEN_TTL_MS },
       ]),
-    ).toEqual(["verified: refused (closed)", "tick: refused (not_due)", "tick: expired -> decline"]);
+    ).toEqual(["verified: refused (screening)", "tick: refused (not_due)", "tick: expired -> decline"]);
   });
 
   test("a late audit result after the sweep changes nothing", () => {
