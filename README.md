@@ -3,6 +3,10 @@
 Kitan checks people who ask to join your Telegram group. Each person completes
 a short Cloudflare check before the bot lets them in.
 
+This fork adds optional Google reCAPTCHA v2 as an alternative CAPTCHA provider
+for self-hosted deployments. Turnstile remains the default. Users can switch
+providers if their connection or the verification service is causing trouble.
+
 ## Use it in your group
 
 1. In the group settings, turn on **Approve new members**.
@@ -86,11 +90,11 @@ so Kitan makes each spam attempt cost an account:
     changed, it is audited afresh on the next request; or the group's admins.
   - **suspect** — weaker evidence: a keyword match alone, or a model the
     profile needed did not answer (error, timeout, or the day's model budget is
-    spent). The **strict check: two Cloudflare Turnstile checks and one simple
-    sum, in a shuffled order**. A wrong sum gets a fresh question; only the
+    spent). The **strict check: two CAPTCHA checks (Turnstile or the optional
+    reCAPTCHA) and one simple sum, in a shuffled order**. A wrong sum gets a fresh question; only the
     current step is ever checked. When a model had not answered, the audit is
     finished after the check and before approval, and an ad is still declined.
-  - **clean** — the ordinary single Turnstile check.
+  - **clean** — the ordinary single CAPTCHA check.
 - **People who join directly** (an open group, an invite link, another bot's
   check) came through a door the admins opened, so Kitan does not overrule them
   on a profile: inside the group, only what people post is moderated, as in the
@@ -200,6 +204,25 @@ Do not run another program with the same bot token: Telegram sends updates to
 only one place.
 
 Run the tests with `bun run check`.
+
+### Optional reCAPTCHA fallback
+
+Register your verification domain for the reCAPTCHA v2 checkbox at the
+[Google reCAPTCHA console](https://www.google.com/recaptcha/admin/create).
+Store its site key and secret with Wrangler:
+
+```shell
+bunx wrangler secret put RECAPTCHA_SITE_KEY
+bunx wrangler secret put RECAPTCHA_SECRET_KEY
+```
+
+Deploy the Worker. With both keys configured, the verification page offers a
+switch between Turnstile and Google reCAPTCHA via `www.recaptcha.net`. Each
+CAPTCHA step requires a valid token from one provider. Strict checks still
+require two separate CAPTCHA completions and the arithmetic question. Mute
+appeals also support either provider. If Google returns a quota error or the
+service is unavailable, the check fails and the user can switch to Turnstile.
+Without the Google keys the page uses Turnstile alone.
 
 ### Guard bot mode
 

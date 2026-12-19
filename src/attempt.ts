@@ -25,8 +25,8 @@ interface Base {
   createdAt: number;
   expiresAt: number;
   misses: number; // recent checks this person let lapse in this group (see patience)
-  // A profile the audit flagged gets two Turnstile checks and one arithmetic question,
-  // shuffled; null is the ordinary single Turnstile check.
+  // A profile the audit flagged gets two CAPTCHA checks and one arithmetic question,
+  // shuffled; null is the ordinary single CAPTCHA check.
   challenge: ChallengeState | null;
 }
 
@@ -49,7 +49,8 @@ export interface PublicStep {
   question?: string;
 }
 
-// Two Turnstile checks and one sum, in every shuffled order.
+// Two CAPTCHA checks and one sum, in every shuffled order. Keep the existing "cf" step
+// kind for stored challenges and older clients.
 const STRICT_STEPS: StepKind[][] = [
   ["cf", "cf", "math"],
   ["cf", "math", "cf"],

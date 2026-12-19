@@ -1,14 +1,15 @@
 // The Mini App. One flat screen inside Telegram: which group, the check, and a status
-// line. A strict check walks two Turnstile widgets and one sum in a shuffled order, so
-// the same screen swaps between them without ever showing two widgets or reusing a
-// spent token. Colors come from Telegram's theme variables; the retry action is
+// line. A strict check walks two CAPTCHA checks and one sum in a shuffled order.
+// Turnstile is the default; an optional reCAPTCHA widget can replace it for any step.
+// Colors come from Telegram's theme variables; the retry action is
 // Telegram's native MainButton.
 import { MESSAGES, selectLang } from "./i18n";
 
 const MESSAGES_JSON = JSON.stringify(MESSAGES).replace(/</g, "\\u003c");
 
-export function renderPage(siteKey: string): string {
+export function renderPage(siteKey: string, recaptchaSiteKey?: string): string {
   const safeKey = JSON.stringify(siteKey.replace(/[^A-Za-z0-9_-]/g, ""));
+  const safeRecaptchaKey = JSON.stringify((recaptchaSiteKey ?? "").replace(/[^A-Za-z0-9_-]/g, ""));
   return `<!doctype html>
 <html>
 <head>
@@ -65,6 +66,18 @@ export function renderPage(siteKey: string): string {
   .lede { margin: 0; color: var(--muted); font-size: 14px; text-wrap: pretty; }
   .check { display: flex; flex-direction: column; gap: var(--space-3); }
   #widget:empty { display: none; }
+  #provider-switch {
+    align-self: flex-start;
+    padding: var(--space-2) 0;
+    border: 0;
+    background: transparent;
+    color: var(--tg-theme-link-color, var(--fg));
+    font: inherit;
+    text-align: start;
+    text-decoration: underline;
+    cursor: pointer;
+  }
+  #provider-switch:disabled { opacity: .6; cursor: default; }
   .math { display: flex; flex-direction: column; gap: var(--space-3); }
   .question { margin: 0; font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
   #math-form { display: flex; gap: var(--space-2); }
@@ -117,7 +130,11 @@ export function renderPage(siteKey: string): string {
     <p class="meta" id="meta" hidden></p>
   </div>
   <div class="check">
-    <div id="widget"></div>
+    <div id="widget" hidden>
+      <div id="turnstile-widget"></div>
+      <div id="recaptcha-widget" hidden></div>
+    </div>
+    <button id="provider-switch" type="button" hidden></button>
     <div class="math" id="math" hidden>
       <p class="lede" id="math-lede"></p>
       <p class="question" id="math-question"></p>
@@ -135,6 +152,7 @@ export function renderPage(siteKey: string): string {
 </main>
 <script>
   const SITE_KEY = ${safeKey};
+  const RECAPTCHA_KEY = ${safeRecaptchaKey};
   const tg = window.Telegram && window.Telegram.WebApp;
   const token = new URLSearchParams(location.search).get("token") || "";
   const MESSAGES = ${MESSAGES_JSON};
@@ -165,6 +183,11 @@ export function renderPage(siteKey: string): string {
 
   const app = document.getElementById("app");
   const widgetHost = document.getElementById("widget");
+  const switchButton = document.getElementById("provider-switch");
+  const hosts = {
+    turnstile: document.getElementById("turnstile-widget"),
+    recaptcha: document.getElementById("recaptcha-widget"),
+  };
   const mathBox = document.getElementById("math");
   const mathForm = document.getElementById("math-form");
   const mathInput = document.getElementById("math-input");
@@ -174,11 +197,10 @@ export function renderPage(siteKey: string): string {
   const icon = document.getElementById("icon");
   const meta = document.getElementById("meta");
   let step = null;
-  let turnstileToken = "";
-  let widgetId = null;
-  let widgetRendered = false;
-  let turnstileReady = false;
-  let turnstileFailed = false;
+  let provider = "turnstile";
+  const widgetIds = { turnstile: null, recaptcha: null };
+  const scriptLoads = {};
+  let widgetView = 0;
   let openedAt = Date.now();
   let solveMs = null;
   let expiresAt = 0;
@@ -210,8 +232,18 @@ export function renderPage(siteKey: string): string {
   }
 
   function hideChecks() {
+    widgetView++;
     widgetHost.hidden = true;
     mathBox.hidden = true;
+    switchButton.hidden = true;
+  }
+
+  function showSwitch() {
+    switchButton.hidden = !RECAPTCHA_KEY || !opened || Boolean(step && step.kind === "math") ||
+      app.dataset.state === "blocked" || app.dataset.state === "success";
+    const alternate = provider === "turnstile" ? "Google reCAPTCHA" : "Cloudflare Turnstile";
+    switchButton.textContent = T.useProvider.replace("{provider}", alternate);
+    switchButton.disabled = submitting;
   }
 
   // Terminal: nothing on this page can fix it.
@@ -228,6 +260,7 @@ export function renderPage(siteKey: string): string {
   function fail(text) {
     hideChecks();
     show("error", text);
+    showSwitch();
     haptic("error");
     retryButton(true);
   }
@@ -259,32 +292,72 @@ export function renderPage(siteKey: string): string {
     return { ok: response.ok, status: response.status, body };
   }
 
-  function resetWidget() {
-    turnstileToken = "";
-    if (window.turnstile && widgetId !== null) window.turnstile.reset(widgetId);
+  function captchaApi(name) {
+    return name === "turnstile" ? window.turnstile : window.grecaptcha;
   }
 
-  // Show the Turnstile widget, rendering it once; later visits reset the same widget,
-  // so no second widget is ever created and no spent token survives.
-  function ensureWidget() {
-    if (app.dataset.state === "blocked") return;
+  // Load Google only if the user chooses it. A failed or stalled script can be retried
+  // or replaced with the other provider without reloading Telegram's signed session.
+  function loadCaptcha(name) {
+    if (scriptLoads[name]) return scriptLoads[name];
+    if (captchaApi(name) && typeof captchaApi(name).render === "function") return Promise.resolve(captchaApi(name));
+    scriptLoads[name] = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      const finish = () => {
+        clearTimeout(timeout);
+        const api = captchaApi(name);
+        if (api && typeof api.render === "function") resolve(api);
+        else { script.remove(); reject(new Error("CAPTCHA API unavailable")); }
+      };
+      const failed = () => {
+        clearTimeout(timeout);
+        script.remove();
+        reject(new Error("CAPTCHA script unavailable"));
+      };
+      const timeout = setTimeout(failed, 12000);
+      script.onerror = failed;
+      if (name === "turnstile") {
+        script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+        script.onload = finish;
+      } else {
+        window.kitanRecaptchaLoaded = finish;
+        const googleLang = lang === "zh" ? "zh-CN" : lang === "zh-hant" ? "zh-TW" : lang;
+        script.src = "https://www.recaptcha.net/recaptcha/api.js?onload=kitanRecaptchaLoaded&render=explicit&hl=" + encodeURIComponent(googleLang);
+      }
+      document.head.append(script);
+    }).catch((error) => {
+      delete scriptLoads[name];
+      throw error;
+    });
+    return scriptLoads[name];
+  }
+
+  // Render each widget at most once. Reset it whenever a new CAPTCHA step starts or
+  // the user switches providers; hidden widgets cannot submit callbacks.
+  async function ensureWidget() {
+    if (!opened || app.dataset.state === "blocked" || app.dataset.state === "success") return;
+    const view = ++widgetView;
+    const name = provider;
     mathBox.hidden = true;
     widgetHost.hidden = false;
-    if (!turnstileReady) {
-      if (turnstileFailed) fail(T.loadFailed);
-      return;
-    }
-    if (!widgetRendered) {
-      renderWidget();
-      widgetRendered = true;
-    } else {
-      resetWidget();
+    hosts.turnstile.hidden = name !== "turnstile";
+    hosts.recaptcha.hidden = name !== "recaptcha";
+    retryButton(false);
+    show("loading", T.loading);
+    showSwitch();
+    try {
+      const api = await loadCaptcha(name);
+      if (view !== widgetView) return;
       show("waiting", stepText());
+      if (widgetIds[name] === null) renderWidget(name, api);
+      else api.reset(widgetIds[name]);
+    } catch {
+      if (view === widgetView) fail(T.loadFailed);
     }
   }
 
   function showMath(next, warning) {
-    widgetHost.hidden = true;
+    hideChecks();
     mathBox.hidden = false;
     document.getElementById("math-lede").textContent = T.mathLede;
     mathQuestion.textContent = next.question + " = ?";
@@ -306,35 +379,37 @@ export function renderPage(siteKey: string): string {
     else ensureWidget();
   }
 
-  function renderWidget() {
-    widgetId = window.turnstile.render("#widget", {
-      sitekey: SITE_KEY,
+  function renderWidget(name, api) {
+    const active = () => opened && provider === name && !widgetHost.hidden && (!step || step.kind === "cf") && !submitting;
+    widgetIds[name] = api.render(hosts[name], {
+      sitekey: name === "turnstile" ? SITE_KEY : RECAPTCHA_KEY,
       theme: tg.colorScheme === "dark" ? "dark" : "light",
-      size: "flexible",
+      size: name === "turnstile" ? "flexible" : window.innerWidth < 340 ? "compact" : "normal",
       callback: (value) => {
-        turnstileToken = value;
+        if (!active() || !value) return;
         if (solveMs === null) solveMs = Date.now() - openedAt;
-        submit();
+        submit(name === "turnstile" ? { turnstileToken: value } : { recaptchaToken: value });
       },
-      "error-callback": () => { fail(T.loadFailed); return true; },
-      "expired-callback": () => { turnstileToken = ""; show("waiting", stepText()); },
+      "error-callback": () => { if (active()) fail(T.loadFailed); return true; },
+      "expired-callback": () => {
+        if (!active()) return;
+        if (name === "turnstile") show("waiting", stepText());
+        else fail(T.failed);
+      },
     });
-    show("waiting", stepText());
   }
 
-  async function submit() {
+  async function submit(captcha = null) {
     if (submitting) return;
     const math = Boolean(step && step.kind === "math");
     const answer = math ? mathInput.value.trim() : "";
-    if (math ? !answer : !turnstileToken) return;
+    if (math ? !answer : !captcha) return;
     submitting = true;
     retryButton(false);
     mathSubmit.disabled = true;
+    switchButton.disabled = true;
     show("loading", T.sending);
-    // A Turnstile token is single-use: drop it before the request so a stray callback
-    // cannot submit it twice.
-    const payload = math ? { answer, solveMs } : { turnstileToken, solveMs };
-    if (!math) turnstileToken = "";
+    const payload = math ? { answer, solveMs } : Object.assign({ solveMs }, captcha);
     try {
       const result = await api("/api/verify", payload);
       if (result.ok && result.body.done === false && result.body.step) {
@@ -343,6 +418,7 @@ export function renderPage(siteKey: string): string {
         return;
       }
       if (result.ok) {
+        hideChecks();
         show("success", T.success);
         haptic("success");
         meta.hidden = true;
@@ -364,15 +440,23 @@ export function renderPage(siteKey: string): string {
     } finally {
       submitting = false;
       mathSubmit.disabled = false;
+      switchButton.disabled = false;
     }
   }
 
   function retry() {
+    if (submitting) return;
     retryButton(false);
+    if (!opened) { location.reload(); return; }
     if (step && step.kind === "math") { applyStep(step); return; }
-    if (!window.turnstile) { location.reload(); return; }
     ensureWidget();
   }
+
+  switchButton.addEventListener("click", () => {
+    if (switchButton.hidden || submitting) return;
+    provider = provider === "turnstile" ? "recaptcha" : "turnstile";
+    ensureWidget();
+  });
 
   mathForm.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -405,19 +489,7 @@ export function renderPage(siteKey: string): string {
     }).catch(() => fail(T.offline));
     open(3);
 
-    const script = document.createElement("script");
-    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-    script.onload = () => {
-      if (app.dataset.state === "blocked") return;
-      turnstileReady = true;
-      openedAt = Date.now();
-      if (opened && (!step || step.kind === "cf")) ensureWidget();
-    };
-    script.onerror = () => {
-      turnstileFailed = true;
-      if (opened && (!step || step.kind === "cf")) fail(T.loadFailed);
-    };
-    document.head.append(script);
+    loadCaptcha("turnstile").catch(() => {});
   }
 </script>
 </body>

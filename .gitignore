@@ -3,5 +3,6 @@
 .env
 .env.*
 .dev.vars
+.bot-token
 node_modules/
 .wrangler/
