@@ -77,6 +77,10 @@ export class World {
   readonly env: Env;
   calls: Call[] = [];
   turnstile: { success: boolean; hostname?: string } = { success: true, hostname: new URL(ORIGIN).hostname };
+  recaptcha: { success: boolean; hostname?: string; "error-codes"?: string[] } = { success: true, hostname: new URL(ORIGIN).hostname };
+  recaptchaDown = false;
+  recaptchaCalls: URLSearchParams[] = [];
+  private spentRecaptchaTokens = new Set<string>();
   failMethods: Record<string, string> = {};
   lolsBanned = new Set<number>();
   admins: { id: number; is_bot?: boolean; status?: string; can_change_info?: boolean }[] = [];
@@ -129,6 +133,17 @@ export class World {
   private async network(input: string | URL, init?: RequestInit): Promise<Response> {
     const url = new URL(String(input));
     if (url.hostname === "challenges.cloudflare.com") return Response.json(this.turnstile);
+    if (url.hostname === "www.recaptcha.net") {
+      const params = new URLSearchParams(String(init?.body));
+      this.recaptchaCalls.push(params);
+      if (this.recaptchaDown) throw new Error("timeout");
+      const token = params.get("response") ?? "";
+      if (this.spentRecaptchaTokens.has(token)) {
+        return Response.json({ success: false, "error-codes": ["timeout-or-duplicate"] });
+      }
+      if (this.recaptcha.success) this.spentRecaptchaTokens.add(token);
+      return Response.json(this.recaptcha);
+    }
     if (url.hostname === "api.lols.bot") {
       if (this.lolsDown) throw new Error("timeout");
       return Response.json({ ok: true, banned: this.lolsBanned.has(Number(url.searchParams.get("id"))) });

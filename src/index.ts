@@ -18,6 +18,7 @@ import { advance, expirePending, onJoinRequest, rejectedOnRecheck, resumeFor } f
 import { type Context, hourly, onGroupMessage, onMemberUpdate } from "./moderation";
 import { noticeInviteLinks, notifyAdmins } from "./notice";
 import { renderPage } from "./page";
+import { verifyRecaptcha } from "./recaptcha";
 import { botUsername, callTelegram, isGone, log, messageOf } from "./telegram";
 import { verifyTurnstile } from "./turnstile";
 import type { Env, InitData, Message, TelegramUser, Update } from "./types";
@@ -45,7 +46,7 @@ export default {
     try {
       switch (route) {
         case "GET /":
-          return new Response(renderPage(env.TURNSTILE_SITE_KEY), {
+          return new Response(renderPage(env.TURNSTILE_SITE_KEY, env.RECAPTCHA_SECRET_KEY ? env.RECAPTCHA_SITE_KEY : undefined), {
             headers: {
               "content-type": "text/html; charset=utf-8",
               "cache-control": "no-store",
@@ -162,6 +163,7 @@ interface ClientBody {
   initData?: string;
   token?: string;
   turnstileToken?: string;
+  recaptchaToken?: string;
   answer?: unknown;
   solveMs?: number;
 }
@@ -238,14 +240,26 @@ async function handleVerify(request: Request, env: Env, hostname: string): Promi
   const { body, data } = await authenticate(request, env);
   const now = Date.now();
   const solveMs = Number.isFinite(body.solveMs) ? Math.round(Number(body.solveMs)) : null;
-  const passed = () => verifyTurnstile(env.TURNSTILE_SECRET_KEY, body.turnstileToken, request.headers.get("cf-connecting-ip"), hostname);
+  const usesRecaptcha = body.recaptchaToken !== undefined;
+  const failureEvent = usesRecaptcha ? "recaptcha_failed" : "turnstile_failed";
+  const remoteIp = request.headers.get("cf-connecting-ip");
+  const passed = async () => {
+    if (usesRecaptcha) {
+      if (body.turnstileToken !== undefined) return "recaptcha:multiple-tokens";
+      if (!env.RECAPTCHA_SITE_KEY || !env.RECAPTCHA_SECRET_KEY) return "recaptcha:not-configured";
+      if (typeof body.recaptchaToken !== "string" || !body.recaptchaToken) return "recaptcha:missing-token";
+      const failure = await verifyRecaptcha(env.RECAPTCHA_SECRET_KEY, body.recaptchaToken, remoteIp, hostname);
+      return failure === null ? null : `recaptcha:${failure}`;
+    }
+    return verifyTurnstile(env.TURNSTILE_SECRET_KEY, body.turnstileToken, remoteIp, hostname);
+  };
 
   if (isAppealToken(body.token)) {
     const appeal = await appealFor(env, body.token, data, now);
     await recordAppealTry(env.DB, appeal.token, solveMs);
     const failure = await passed();
     if (failure) {
-      log("turnstile_failed", { appeal: appeal.token, error: failure });
+      log(failureEvent, { appeal: appeal.token, error: failure });
       throw new HttpError(400, "The check failed. Try again.");
     }
     if (!(await passAppeal(env, appeal, data.user, solveMs, now))) throw new HttpError(409, "Already lifted.");
@@ -255,12 +269,12 @@ async function handleVerify(request: Request, env: Env, hostname: string): Promi
   const attempt = await attemptFor(env, body, data);
   await recordTry(env.DB, attempt.id, now, solveMs);
   const challenge = attempt.challenge;
-  if (challenge) return verifyStep(env, attempt, challenge, body, data.user, passed, now);
+  if (challenge) return verifyStep(env, attempt, challenge, body, data.user, passed, failureEvent, now);
 
   const failure = await passed();
   if (failure) {
     await recordTurnstileError(env.DB, attempt.id, failure);
-    log("turnstile_failed", { attempt: attempt.id, error: failure });
+    log(failureEvent, { attempt: attempt.id, error: failure });
     throw new HttpError(400, "The check failed. Try again.");
   }
 
@@ -269,7 +283,7 @@ async function handleVerify(request: Request, env: Env, hostname: string): Promi
   return json({ ok: true });
 }
 
-// One step of a strict check: a Turnstile solve or the sum, then the next step or approval.
+// One step of a strict check: either CAPTCHA provider or the sum, then the next step or approval.
 // Only the current step is looked at, so a token spent on an earlier one is no use here.
 // An incomplete audit is finished before approval: passing proves a person, not an honest one.
 async function verifyStep(
@@ -279,6 +293,7 @@ async function verifyStep(
   body: ClientBody,
   user: TelegramUser,
   passed: () => Promise<string | null>,
+  failureEvent: string,
   now: number,
 ): Promise<Response> {
   const kind = challenge.steps[challenge.index];
@@ -286,7 +301,7 @@ async function verifyStep(
     const failure = await passed();
     if (failure) {
       await recordTurnstileError(env.DB, attempt.id, failure);
-      log("turnstile_failed", { attempt: attempt.id, error: failure });
+      log(failureEvent, { attempt: attempt.id, error: failure });
       throw new HttpError(400, "The check failed. Try again.");
     }
   } else {

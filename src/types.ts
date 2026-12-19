@@ -5,6 +5,8 @@ export interface Env {
   WEBHOOK_SECRET: string;
   TURNSTILE_SITE_KEY: string;
   TURNSTILE_SECRET_KEY: string;
+  RECAPTCHA_SITE_KEY?: string;
+  RECAPTCHA_SECRET_KEY?: string;
 }
 
 export interface TelegramUser {

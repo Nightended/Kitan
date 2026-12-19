@@ -2,6 +2,7 @@
 // Whole user journeys and adversaries live in simulation.test.ts.
 import { beforeEach, expect, test } from "bun:test";
 import { MESSAGES } from "../src/i18n";
+import { renderPage } from "../src/page";
 import { ORIGIN, World, answerFor, readStep, readVerify } from "./harness";
 
 const USER = 42;
@@ -297,6 +298,123 @@ test("a Turnstile token issued for another site is recorded and refused", async 
   w.turnstile = { success: true, hostname: "evil.example" };
   expect(await w.completeCheck(USER, CHAT)).toBe(400);
   expect(w.latestAttempt(USER, CHAT)).toMatchObject({ status: "pending", turnstile_error: "hostname-mismatch:evil.example" });
+});
+
+function enableGoogle() {
+  w.env.RECAPTCHA_SITE_KEY = "google-site";
+  w.env.RECAPTCHA_SECRET_KEY = "google-secret";
+}
+
+test("the page exposes only the configured site key and its script parses", () => {
+  const page = renderPage("cf-site", "google-site");
+  expect(page).toContain('const RECAPTCHA_KEY = "google-site"');
+  expect(renderPage("cf-site")).toContain('const RECAPTCHA_KEY = ""');
+  const script = page.match(/<script>\s*([\s\S]*?)<\/script>/)?.[1];
+  expect(script).toBeDefined();
+  expect(() => new Function(script!)).not.toThrow();
+});
+
+test("a failed Turnstile check can be followed by a valid Google check", async () => {
+  enableGoogle();
+  await w.requestJoin(USER, CHAT);
+  const token = w.latestAttempt(USER, CHAT).token;
+  const initData = await w.initData(USER);
+  w.turnstile = { success: false };
+  expect((await w.post("/api/verify", { token, initData, turnstileToken: "cf-fail" })).status).toBe(400);
+  expect(w.latestAttempt(USER, CHAT).status).toBe("pending");
+  expect((await w.post("/api/verify", { token, initData, recaptchaToken: "google-pass" })).status).toBe(200);
+  expect(w.latestAttempt(USER, CHAT).status).toBe("approved");
+  expect(w.recaptchaCalls[0].get("secret")).toBe("google-secret");
+  expect(w.recaptchaCalls[0].get("response")).toBe("google-pass");
+  expect(w.callsTo("approveChatJoinRequest")).toHaveLength(1);
+});
+
+test("Google is refused without configuration, with two tokens, or with forged identity", async () => {
+  await w.requestJoin(USER, CHAT);
+  const token = w.latestAttempt(USER, CHAT).token;
+  const initData = await w.initData(USER);
+  expect((await w.post("/api/verify", { token, initData, recaptchaToken: "google" })).status).toBe(400);
+  enableGoogle();
+  expect((await w.post("/api/verify", { token, initData, recaptchaToken: "google", turnstileToken: "cf" })).status).toBe(400);
+  expect((await w.post("/api/verify", { token, initData: await w.initData(7), recaptchaToken: "google" })).status).toBe(404);
+  expect(w.recaptchaCalls).toHaveLength(0);
+  expect(w.latestAttempt(USER, CHAT).status).toBe("pending");
+});
+
+test("Google verification fails closed on provider outage, quota errors and wrong hostname", async () => {
+  enableGoogle();
+  await w.requestJoin(USER, CHAT);
+  const token = w.latestAttempt(USER, CHAT).token;
+  const initData = await w.initData(USER);
+  w.recaptchaDown = true;
+  expect((await w.post("/api/verify", { token, initData, recaptchaToken: "down" })).status).toBe(400);
+  w.recaptchaDown = false;
+  w.recaptcha = { success: true, hostname: new URL(ORIGIN).hostname, "error-codes": ["Over free quota."] };
+  expect((await w.post("/api/verify", { token, initData, recaptchaToken: "quota" })).status).toBe(400);
+  w.recaptcha = { success: true, hostname: "other.example" };
+  expect((await w.post("/api/verify", { token, initData, recaptchaToken: "wrong-host" })).status).toBe(400);
+  expect(w.latestAttempt(USER, CHAT)).toMatchObject({ status: "pending", turnstile_error: "recaptcha:hostname-mismatch:other.example" });
+  expect(w.callsTo("approveChatJoinRequest")).toHaveLength(0);
+  expect((await w.post("/api/verify", { token, initData, turnstileToken: "cf-pass" })).status).toBe(200);
+});
+
+test("strict screening still requires two CAPTCHA solves and one sum with mixed providers", async () => {
+  enableGoogle();
+  await w.requestJoin(USER, CHAT, { queryId: "GOOGLE", bio: "日入过万" });
+  const initData = await w.initData(USER, { chat_join_request_query_id: "GOOGLE" });
+  let step = readStep(await (await w.post("/api/open", { initData })).json());
+  let checks = 0;
+  let sums = 0;
+  while (step) {
+    const payload = step.kind === "math"
+      ? { answer: answerFor(step.question!) }
+      : checks++ === 0 ? { recaptchaToken: "google-fresh" } : { turnstileToken: "cf-fresh" };
+    if (step.kind === "math") sums++;
+    const response = await w.post("/api/verify", { initData, ...payload });
+    expect(response.status).toBe(200);
+    const result = readVerify(await response.json());
+    if (result.done !== false) break;
+    expect(w.latestAttempt(USER, CHAT).status).toBe("pending");
+    step = result.step;
+  }
+  expect(checks).toBe(2);
+  expect(sums).toBe(1);
+  expect(w.recaptchaCalls).toHaveLength(1);
+  expect(w.latestAttempt(USER, CHAT).status).toBe("approved");
+});
+
+test("an expired or reused Google token cannot solve the second CAPTCHA step", async () => {
+  enableGoogle();
+  await w.requestJoin(USER, CHAT, { queryId: "GOOGLE", bio: "日入过万" });
+  const initData = await w.initData(USER, { chat_join_request_query_id: "GOOGLE" });
+  let step = readStep(await (await w.post("/api/open", { initData })).json());
+  let checks = 0;
+  while (step) {
+    if (step.kind === "cf" && checks++ === 1) {
+      expect((await w.post("/api/verify", { initData, recaptchaToken: "google-once" })).status).toBe(400);
+      expect(w.latestAttempt(USER, CHAT).status).toBe("pending");
+      return;
+    }
+    const payload = step.kind === "math" ? { answer: answerFor(step.question!) } : { recaptchaToken: "google-once" };
+    const response = await w.post("/api/verify", { initData, ...payload });
+    expect(response.status).toBe(200);
+    step = readVerify(await response.json()).step;
+  }
+  throw new Error("strict challenge did not reach the second CAPTCHA");
+});
+
+test("the Google check lifts a mute once, and remains bound to the muted user", async () => {
+  enableGoogle();
+  await w.requestJoin(USER, CHAT);
+  expect(await w.completeCheck(USER, CHAT)).toBe(200);
+  await w.say(USER, CHAT, "visit t.me/example");
+  const note = w.callsTo("sendMessage").find((call) => call.params.ephemeral_message_parameters)!;
+  const token = String(note.params.reply_markup.inline_keyboard[0][0].url).split("start=")[1];
+  expect((await w.post("/api/verify", { token, initData: await w.initData(7), recaptchaToken: "google-appeal" })).status).toBe(410);
+  const initData = await w.initData(USER);
+  expect((await w.post("/api/verify", { token, initData, recaptchaToken: "google-appeal" })).status).toBe(200);
+  expect(w.callsTo("restrictChatMember").at(-1)!.params.permissions.can_send_messages).toBe(true);
+  expect((await w.post("/api/verify", { token, initData, recaptchaToken: "another" })).status).toBe(410);
 });
 
 test("a Telegram outage during approval lets the user retry", async () => {
